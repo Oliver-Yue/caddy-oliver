@@ -1,0 +1,132 @@
+name: Build Caddy (L4 + Naive)
+
+on:
+  workflow_dispatch:
+    inputs:
+      caddy_version:
+        description: 'Caddy 官方版本（默认 latest；如需锁定旧版可填如 2.10.2）'
+        required: false
+        default: 'latest'
+        type: string
+
+env:
+  REGISTRY: ghcr.io
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v6
+
+      - name: 解析 Caddy 镜像版本与标签
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.caddy_version }}
+        run: |
+          set -euo pipefail
+
+          # GHCR 要求镜像路径必须全小写
+          IMAGE_NAME="${GITHUB_REPOSITORY,,}"
+          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+          # 校验版本号输入（允许 latest 或 x / x.y / x.y.z）
+          VERSION="${INPUT_VERSION:-latest}"
+          VERSION="${VERSION#v}"
+          if [[ ! "$VERSION" =~ ^(latest|[0-9]+(\.[0-9]+){0,2})$ ]]; then
+            echo "::error::无效的 caddy_version: $VERSION（请输入 latest 或类似 2.10.2 的版本号）"
+            exit 1
+          fi
+
+          if [ "$VERSION" = "latest" ]; then
+            BUILDER_IMAGE="caddy:builder"
+            RUNTIME_IMAGE="caddy:latest"
+            IS_LATEST="true"
+          else
+            BUILDER_IMAGE="caddy:${VERSION}-builder"
+            RUNTIME_IMAGE="caddy:${VERSION}"
+            IS_LATEST="false"
+          fi
+
+          # 拉取最新目标官方镜像，提取其中的精确 Caddy 版本号
+          docker pull "$RUNTIME_IMAGE"
+          ACTUAL_VERSION=$(docker run --rm "$RUNTIME_IMAGE" caddy version | awk '{print $1}' | sed 's/^v//')
+          if [ -z "$ACTUAL_VERSION" ]; then
+            echo "::error::无法从 ${RUNTIME_IMAGE} 解析 Caddy 版本号"
+            exit 1
+          fi
+
+          BUILD_DATE=$(date -u +%Y%m%d)
+
+          echo "builder_image=${BUILDER_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "runtime_image=${RUNTIME_IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "actual_version=${ACTUAL_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+          echo "is_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
+
+          echo "构建镜像: ${BUILDER_IMAGE}"
+          echo "基础镜像: ${RUNTIME_IMAGE} (Caddy ${ACTUAL_VERSION})"
+
+      - name: 配置 Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: 登录到 GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 生成镜像标签与 OCI 元数据
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}
+          tags: |
+            type=raw,value=latest,enable=${{ steps.version.outputs.is_latest == 'true' }}
+            type=raw,value=${{ steps.version.outputs.actual_version }}
+            type=raw,value=${{ steps.version.outputs.actual_version }}-${{ steps.version.outputs.build_date }}
+
+      - name: 构建并推送多架构镜像 (amd64 + arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          pull: true
+          no-cache: true
+          # 关闭 provenance 可避免多架构清单中出现 unknown/unknown 条目，兼容各类 NAS/面板
+          provenance: false
+          build-args: |
+            CADDY_BUILDER_IMAGE=${{ steps.version.outputs.builder_image }}
+            CADDY_IMAGE=${{ steps.version.outputs.runtime_image }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: 验证多架构清单与内置插件
+        env:
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:${{ steps.version.outputs.actual_version }}
+        run: |
+          set -euo pipefail
+
+          echo "=== 1. 检查多架构 Manifest（应同时包含 linux/amd64 与 linux/arm64）==="
+          docker buildx imagetools inspect "$IMAGE_REF"
+
+          echo "=== 2. 检查 Caddy 版本 ==="
+          docker pull --platform linux/amd64 "$IMAGE_REF"
+          docker run --rm --platform linux/amd64 "$IMAGE_REF" caddy version
+
+          echo "=== 3. 检查 caddy-l4 与 naive 插件是否成功编入 ==="
+          MODULES=$(docker run --rm --platform linux/amd64 "$IMAGE_REF" caddy list-modules --packages --versions)
+          echo "$MODULES" | grep -E '^(layer4(\.|$|[[:space:]])|http\.handlers\.forward_proxy([[:space:]]|$))'
+
+          # 强校验：确认 layer4 与 klzgrad/forwardproxy 都存在，否则标记构建失败
+          echo "$MODULES" | grep -Eq '^layer4([[:space:]]|$)'
+          echo "$MODULES" | grep -Eq '^http\.handlers\.forward_proxy([[:space:]]|$)'
+          echo "$MODULES" | grep -q 'github\.com/klzgrad/forwardproxy'
+          echo "✅ 验证通过：多架构镜像与两个插件均正常！"
