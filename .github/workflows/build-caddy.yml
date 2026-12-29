@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: 检出仓库代码
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       # 提前登录 GHCR，确保私有镜像包在巡检阶段也能读取 :latest 的指纹标签
       - name: 登录到 GitHub Container Registry (GHCR)
