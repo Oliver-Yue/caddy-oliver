@@ -8,9 +8,16 @@ on:
         required: false
         default: 'latest'
         type: string
+  schedule:
+    # 每天 UTC 20:17（即北京时间次日 04:17）巡检上游，错开整点排队高峰
+    - cron: '17 20 * * *'
 
 env:
   REGISTRY: ghcr.io
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
@@ -23,8 +30,16 @@ jobs:
       - name: 检出仓库代码
         uses: actions/checkout@v6
 
-      - name: 解析 Caddy 镜像版本与标签
-        id: version
+      # 提前登录 GHCR，确保私有镜像包在巡检阶段也能读取 :latest 的指纹标签
+      - name: 登录到 GitHub Container Registry (GHCR)
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 解析版本并检查上游更新
+        id: check
         env:
           INPUT_VERSION: ${{ inputs.caddy_version }}
         run: |
@@ -32,7 +47,6 @@ jobs:
 
           # GHCR 要求镜像路径必须全小写
           IMAGE_NAME="${GITHUB_REPOSITORY,,}"
-          echo "image_name=${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
 
           # 校验版本号输入（允许 latest 或 x / x.y / x.y.z）
           VERSION="${INPUT_VERSION:-latest}"
@@ -52,46 +66,185 @@ jobs:
             IS_LATEST="false"
           fi
 
-          # 拉取最新目标官方镜像，提取其中的精确 Caddy 版本号
-          docker pull "$RUNTIME_IMAGE"
-          ACTUAL_VERSION=$(docker run --rm "$RUNTIME_IMAGE" caddy version | awk '{print $1}' | sed 's/^v//')
+          # 1. 获取官方 Caddy 多架构清单摘要（仅拉取元数据，不下载镜像层）
+          BUILDER_DIGEST=$(docker buildx imagetools inspect "$BUILDER_IMAGE" --format '{{.Manifest.Digest}}')
+          RUNTIME_DIGEST=$(docker buildx imagetools inspect "$RUNTIME_IMAGE" --format '{{.Manifest.Digest}}')
+          if [[ ! "$BUILDER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::无法解析 ${BUILDER_IMAGE} 的有效 Digest: ${BUILDER_DIGEST}"
+            exit 1
+          fi
+          if [[ ! "$RUNTIME_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::无法解析 ${RUNTIME_IMAGE} 的有效 Digest: ${RUNTIME_DIGEST}"
+            exit 1
+          fi
+
+          # 2. 解析 mholt/caddy-l4 最新稳定 v* 标签（无稳定标签时回退 HEAD）
+          # 先存入变量再筛选并用 sed -n '1p'，避免 head 提前关闭管道触发 pipefail SIGPIPE
+          L4_TAGS=$(git ls-remote --tags --refs --sort=-v:refname https://github.com/mholt/caddy-l4.git 'v*')
+          L4_TAG_LINE=$(printf '%s\n' "$L4_TAGS" | grep -E 'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n '1p' || true)
+          if [ -n "$L4_TAG_LINE" ]; then
+            L4_COMMIT=$(printf '%s\n' "$L4_TAG_LINE" | awk '{print $1}')
+            L4_REF=$(printf '%s\n' "$L4_TAG_LINE" | awk '{print $2}' | sed 's#^refs/tags/##')
+          else
+            L4_HEAD_LINE=$(git ls-remote https://github.com/mholt/caddy-l4.git HEAD)
+            L4_COMMIT=$(printf '%s\n' "$L4_HEAD_LINE" | awk '{print $1}')
+            L4_REF="$L4_COMMIT"
+          fi
+          if [ -z "$L4_COMMIT" ] || [ -z "$L4_REF" ]; then
+            echo "::error::无法解析 mholt/caddy-l4 的目标版本/提交"
+            exit 1
+          fi
+
+          # 3. 解析 klzgrad/forwardproxy 的 naive 分支最新提交
+          NAIVE_LINE=$(git ls-remote https://github.com/klzgrad/forwardproxy.git refs/heads/naive)
+          NAIVE_COMMIT=$(printf '%s\n' "$NAIVE_LINE" | awk '{print $1}')
+          if [ -z "$NAIVE_COMMIT" ]; then
+            echo "::error::无法解析 klzgrad/forwardproxy@naive 的最新提交"
+            exit 1
+          fi
+
+          # 4. 计算本地 Dockerfile 校验和与汇总上游指纹
+          DOCKERFILE_SHA=$(sha256sum Dockerfile | awk '{print $1}')
+          UPSTREAM_FINGERPRINT=$(printf 'builder=%s\nruntime=%s\nl4=%s@%s\nnaive=%s\ndockerfile=%s\n' \
+            "$BUILDER_DIGEST" "$RUNTIME_DIGEST" "$L4_REF" "$L4_COMMIT" "$NAIVE_COMMIT" "$DOCKERFILE_SHA" \
+            | sha256sum | awk '{print $1}')
+
+          # 5. 判断本次是否需要执行构建
+          SHOULD_BUILD="true"
+          SKIP_REASON=""
+          OLD_FINGERPRINT=""
+
+          if [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            LATEST_REF="${REGISTRY}/${IMAGE_NAME}:latest"
+            if REMOTE_IMAGE_JSON=$(docker buildx imagetools inspect "$LATEST_REF" --format '{{json .Image}}' 2>/tmp/inspect_err.log); then
+              OLD_FINGERPRINT=$(printf '%s\n' "$REMOTE_IMAGE_JSON" | jq -r '(.["linux/amd64"].config.Labels // .config.Labels // {})["io.caddy-oliver.upstream-fingerprint"] // empty')
+              echo "远端 ${LATEST_REF} 指纹: ${OLD_FINGERPRINT:-<未找到指纹标签>}"
+            else
+              echo "::notice::未读取到远端 ${LATEST_REF}（可能是首次构建或尚未推送 :latest），将执行构建。"
+              cat /tmp/inspect_err.log
+            fi
+            rm -f /tmp/inspect_err.log
+
+            if [ -n "$OLD_FINGERPRINT" ] && [ "$OLD_FINGERPRINT" = "$UPSTREAM_FINGERPRINT" ]; then
+              SHOULD_BUILD="false"
+              SKIP_REASON="上游 Caddy、caddy-l4、naive 与 Dockerfile 均无更新（指纹一致）"
+              echo "::notice::${SKIP_REASON}"
+            elif [ "$IS_LATEST" = "true" ]; then
+              # 避免 Docker Hub 官方发版窗口期内 caddy:builder 与 caddy:latest 版本短暂不一致
+              extract_caddy_env_version() {
+                printf '%s\n' "$1" | jq -r '
+                  (.["linux/amd64"].config.Env // .config.Env // [])[]
+                  | select(startswith("CADDY_VERSION="))
+                  | sub("^CADDY_VERSION=v?"; "")
+                ' | sed -n '1p'
+              }
+              BUILDER_IMAGE_JSON=$(docker buildx imagetools inspect "$BUILDER_IMAGE" --format '{{json .Image}}')
+              RUNTIME_IMAGE_JSON=$(docker buildx imagetools inspect "$RUNTIME_IMAGE" --format '{{json .Image}}')
+              BUILDER_CADDY_VER=$(extract_caddy_env_version "$BUILDER_IMAGE_JSON")
+              RUNTIME_CADDY_VER=$(extract_caddy_env_version "$RUNTIME_IMAGE_JSON")
+              if [ -n "$BUILDER_CADDY_VER" ] && [ -n "$RUNTIME_CADDY_VER" ] && [ "$BUILDER_CADDY_VER" != "$RUNTIME_CADDY_VER" ]; then
+                SHOULD_BUILD="false"
+                SKIP_REASON="官方镜像版本暂未同步（caddy:builder=${BUILDER_CADDY_VER}，caddy:latest=${RUNTIME_CADDY_VER}），跳过本次定时构建，等待下次巡检"
+                echo "::notice::${SKIP_REASON}"
+              fi
+            fi
+          else
+            echo "手动触发，强制执行构建。"
+          fi
+
+          # 6. 写入步骤输出
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "builder_image=${BUILDER_IMAGE}"
+            echo "runtime_image=${RUNTIME_IMAGE}"
+            echo "is_latest=${IS_LATEST}"
+            echo "builder_digest=${BUILDER_DIGEST}"
+            echo "runtime_digest=${RUNTIME_DIGEST}"
+            echo "l4_ref=${L4_REF}"
+            echo "l4_commit=${L4_COMMIT}"
+            echo "naive_commit=${NAIVE_COMMIT}"
+            echo "upstream_fingerprint=${UPSTREAM_FINGERPRINT}"
+          } >> "$GITHUB_OUTPUT"
+
+          # 7. 输出中文巡检摘要
+          DECISION_TEXT="执行构建"
+          if [ "$SHOULD_BUILD" = "false" ]; then
+            DECISION_TEXT="跳过构建"
+          fi
+          {
+            echo "## 上游巡检结果"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| :--- | :--- |"
+            echo "| 触发方式 | \`${GITHUB_EVENT_NAME}\` |"
+            echo "| 决策 | **${DECISION_TEXT}** |"
+            if [ -n "$SKIP_REASON" ]; then
+              echo "| 跳过原因 | ${SKIP_REASON} |"
+            fi
+            echo "| Builder 镜像 | \`${BUILDER_IMAGE}\` (\`${BUILDER_DIGEST}\`) |"
+            echo "| Runtime 镜像 | \`${RUNTIME_IMAGE}\` (\`${RUNTIME_DIGEST}\`) |"
+            echo "| caddy-l4 | \`${L4_REF}\` (\`${L4_COMMIT}\`) |"
+            echo "| forwardproxy (naive) | \`${NAIVE_COMMIT}\` |"
+            echo "| Dockerfile SHA256 | \`${DOCKERFILE_SHA}\` |"
+            echo "| 上次指纹 | \`${OLD_FINGERPRINT:-无}\` |"
+            echo "| 最新指纹 | \`${UPSTREAM_FINGERPRINT}\` |"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "构建镜像: ${BUILDER_IMAGE}@${BUILDER_DIGEST}"
+          echo "基础镜像: ${RUNTIME_IMAGE}@${RUNTIME_DIGEST}"
+          echo "caddy-l4: ${L4_REF} (${L4_COMMIT})"
+          echo "naive: ${NAIVE_COMMIT}"
+          echo "最新指纹: ${UPSTREAM_FINGERPRINT}"
+          echo "是否构建: ${SHOULD_BUILD}"
+
+      - name: 提取精确 Caddy 版本号
+        id: version
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          RUNTIME_IMAGE_PINNED: ${{ steps.check.outputs.runtime_image }}@${{ steps.check.outputs.runtime_digest }}
+        run: |
+          set -euo pipefail
+
+          docker pull "$RUNTIME_IMAGE_PINNED"
+          ACTUAL_VERSION=$(docker run --rm "$RUNTIME_IMAGE_PINNED" caddy version | awk '{print $1}' | sed 's/^v//')
           if [ -z "$ACTUAL_VERSION" ]; then
-            echo "::error::无法从 ${RUNTIME_IMAGE} 解析 Caddy 版本号"
+            echo "::error::无法从 ${RUNTIME_IMAGE_PINNED} 解析 Caddy 版本号"
             exit 1
           fi
 
           BUILD_DATE=$(date -u +%Y%m%d)
 
-          echo "builder_image=${BUILDER_IMAGE}" >> "$GITHUB_OUTPUT"
-          echo "runtime_image=${RUNTIME_IMAGE}" >> "$GITHUB_OUTPUT"
           echo "actual_version=${ACTUAL_VERSION}" >> "$GITHUB_OUTPUT"
           echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
-          echo "is_latest=${IS_LATEST}" >> "$GITHUB_OUTPUT"
 
-          echo "构建镜像: ${BUILDER_IMAGE}"
-          echo "基础镜像: ${RUNTIME_IMAGE} (Caddy ${ACTUAL_VERSION})"
+          echo "基础镜像精确版本: Caddy ${ACTUAL_VERSION} (${BUILD_DATE})"
 
       - name: 配置 Docker Buildx
+        if: steps.check.outputs.should_build == 'true'
         uses: docker/setup-buildx-action@v4
-
-      - name: 登录到 GitHub Container Registry (GHCR)
-        uses: docker/login-action@v4
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: 生成镜像标签与 OCI 元数据
         id: meta
+        if: steps.check.outputs.should_build == 'true'
         uses: docker/metadata-action@v6
         with:
-          images: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}
+          images: ${{ env.REGISTRY }}/${{ steps.check.outputs.image_name }}
           tags: |
-            type=raw,value=latest,enable=${{ steps.version.outputs.is_latest == 'true' }}
+            type=raw,value=latest,enable=${{ steps.check.outputs.is_latest == 'true' }}
             type=raw,value=${{ steps.version.outputs.actual_version }}
             type=raw,value=${{ steps.version.outputs.actual_version }}-${{ steps.version.outputs.build_date }}
+          labels: |
+            io.caddy-oliver.upstream-fingerprint=${{ steps.check.outputs.upstream_fingerprint }}
+            io.caddy-oliver.caddy-builder-digest=${{ steps.check.outputs.builder_digest }}
+            io.caddy-oliver.caddy-runtime-digest=${{ steps.check.outputs.runtime_digest }}
+            io.caddy-oliver.caddy-l4-ref=${{ steps.check.outputs.l4_ref }}
+            io.caddy-oliver.caddy-l4-commit=${{ steps.check.outputs.l4_commit }}
+            io.caddy-oliver.naive-commit=${{ steps.check.outputs.naive_commit }}
 
       - name: 构建并推送多架构镜像 (amd64 + arm64)
+        if: steps.check.outputs.should_build == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
@@ -103,14 +256,19 @@ jobs:
           # 关闭 provenance 可避免多架构清单中出现 unknown/unknown 条目，兼容各类 NAS/面板
           provenance: false
           build-args: |
-            CADDY_BUILDER_IMAGE=${{ steps.version.outputs.builder_image }}
-            CADDY_IMAGE=${{ steps.version.outputs.runtime_image }}
+            CADDY_BUILDER_IMAGE=${{ steps.check.outputs.builder_image }}@${{ steps.check.outputs.builder_digest }}
+            CADDY_IMAGE=${{ steps.check.outputs.runtime_image }}@${{ steps.check.outputs.runtime_digest }}
+            CADDY_L4_REF=${{ steps.check.outputs.l4_ref }}
+            NAIVE_REF=${{ steps.check.outputs.naive_commit }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
 
-      - name: 验证多架构清单与内置插件
+      - name: 验证多架构清单、内置插件与指纹标签
+        if: steps.check.outputs.should_build == 'true'
         env:
-          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.version.outputs.image_name }}:${{ steps.version.outputs.actual_version }}
+          IMAGE_REF: ${{ env.REGISTRY }}/${{ steps.check.outputs.image_name }}:${{ steps.version.outputs.actual_version }}
+          EXPECTED_FINGERPRINT: ${{ steps.check.outputs.upstream_fingerprint }}
+          PUBLISHED_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           set -euo pipefail
 
@@ -129,4 +287,24 @@ jobs:
           echo "$MODULES" | grep -Eq '^layer4([[:space:]]|$)'
           echo "$MODULES" | grep -Eq '^http\.handlers\.forward_proxy([[:space:]]|$)'
           echo "$MODULES" | grep -q 'github\.com/klzgrad/forwardproxy'
-          echo "✅ 验证通过：多架构镜像与两个插件均正常！"
+
+          echo "=== 4. 检查远端镜像的 upstream-fingerprint OCI Label ==="
+          PUBLISHED_IMAGE_JSON=$(docker buildx imagetools inspect "$IMAGE_REF" --format '{{json .Image}}')
+          ACTUAL_FINGERPRINT=$(printf '%s\n' "$PUBLISHED_IMAGE_JSON" | jq -r '(.["linux/amd64"].config.Labels // .config.Labels // {})["io.caddy-oliver.upstream-fingerprint"] // empty')
+          if [ "$ACTUAL_FINGERPRINT" != "$EXPECTED_FINGERPRINT" ]; then
+            echo "::error::指纹标签不匹配：预期 ${EXPECTED_FINGERPRINT}，实际 ${ACTUAL_FINGERPRINT:-<空>}"
+            exit 1
+          fi
+
+          {
+            echo "### 已推送标签"
+            echo ""
+            printf '%s\n' "$PUBLISHED_TAGS" | while IFS= read -r tag; do
+              if [ -n "$tag" ]; then
+                echo "- \`${tag}\`"
+              fi
+            done
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "✅ 验证通过：多架构镜像、两个插件与指纹标签均正常！"
